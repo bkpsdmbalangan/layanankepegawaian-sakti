@@ -9,6 +9,7 @@ import { doc, getDoc, setDoc, updateDoc, serverTimestamp } from "https://www.gst
 import { initProfilView, showBerandaView } from "./profil.js";
 import { showPengelolaView } from "./panel-pengelola.js";
 import { showVerifikatorView } from "./panel-verifikator.js";
+import { showTpkView } from "./panel-tpk.js";
 
 const loader = document.getElementById("global-loader");
 const setLoading = (show) => loader.classList.toggle("hidden", !show);
@@ -96,6 +97,20 @@ document.getElementById("btn-cek-nip").addEventListener("click", async () => {
   }
 });
 
+function isProfilLengkapData(p = {}, statusKepeg = "") {
+  if (!p || typeof p !== "object") return false;
+  const wajibUmum = [
+    "no_wa", "jenis_unit_kerja", "unor_induk", "golongan",
+    "tmt_golongan", "tempat_lahir", "tanggal_lahir",
+    "jenis_jabatan", "nama_jabatan", "tmt_jabatan"
+  ];
+  if (!wajibUmum.every((k) => String(p[k] || "").trim() !== "")) return false;
+  if (p.jenis_unit_kerja !== "Unor Induk" && !String(p.nama_unit_kerja || "").trim()) return false;
+  if (p.jenis_jabatan === "Fungsional" && !String(p.jenjang_jf || "").trim()) return false;
+  if (statusKepeg === "PNS" && !String(p.pangkat || "").trim()) return false;
+  return true;
+}
+
 // Submit Pendaftaran
 regForm.addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -135,15 +150,18 @@ regForm.addEventListener("submit", async (e) => {
     const email = `${verifiedPegawai.nip}${EMAIL_DOMAIN}`;
     const cred = await createUserWithEmailAndPassword(auth, email, password);
 
-    // Simpan dokumen awal users/{uid}
-    // Cek apakah Pengelola pernah menginputkan data profil titipan untuk NIP ini
     let dataTitipan = {};
     let sudahLengkap = false;
     try {
       const titipSnap = await getDoc(doc(db, "profil_titipan", verifiedPegawai.nip));
       if (titipSnap.exists()) {
-        dataTitipan = titipSnap.data();
-        sudahLengkap = true;
+        const {
+          role, aktif, akses_layanan, koordinator_layanan,
+          is_ketua_tpk, jabatan_tpk, urutan_tpk,
+          ...cleanTitipan
+        } = titipSnap.data();
+        dataTitipan = cleanTitipan;
+        sudahLengkap = isProfilLengkapData(dataTitipan, verifiedPegawai.status_kepegawaian);
       }
     } catch (e) {}
 
@@ -174,11 +192,12 @@ regForm.addEventListener("submit", async (e) => {
     document.getElementById("nav-group-pengusul").classList.remove("hidden");
     document.getElementById("nav-group-pengelola").classList.add("hidden");
     document.getElementById("nav-group-admin").classList.add("hidden");
+    document.getElementById("nav-group-tpk")?.classList.add("hidden");
 
     if (!sudahLengkap) {
       await initProfilView(window.CURRENT_USER, true);
     } else {
-      showBerandaView(window.CURRENT_USER);
+      await showBerandaView(window.CURRENT_USER);
     }
 
     Swal.fire(
@@ -267,6 +286,7 @@ onAuthStateChanged(auth, async (user) => {
     document.getElementById("nav-group-pengusul").classList.add("hidden");
     document.getElementById("nav-group-pengelola").classList.add("hidden");
     document.getElementById("nav-group-admin").classList.add("hidden");
+    document.getElementById("nav-group-tpk")?.classList.add("hidden");
 
     if (role === "pengusul") {
       document.getElementById("nav-user-role").textContent = "Pengusul";
@@ -274,15 +294,18 @@ onAuthStateChanged(auth, async (user) => {
       if (!userData.profil_lengkap) {
         await initProfilView(userData, true);
       } else {
-        showBerandaView(userData);
+        await showBerandaView(userData);
       }
     } else if (role === "pengelola") {
       const labelSkpd = userData.unor_singkatan || userData.unor_induk || "SKPD";
       document.getElementById("nav-user-role").textContent = `Pengelola – ${labelSkpd}`;
       document.getElementById("nav-group-pengelola").classList.remove("hidden");
-      await showPengelolaView(userData, "beranda");
+      await showPengelolaView(userData, "portal");
+    } else if (role === "tpk") {
+      document.getElementById("nav-user-role").textContent = userData.jabatan_tpk || "Tim Penilai Kinerja (TPK)";
+      document.getElementById("nav-group-tpk")?.classList.remove("hidden");
+      await showTpkView(userData, "portal");
     } else {
-      // Verifikator, Pemantau, Super Admin
       const labelRole =
         role === "superadmin" ? "Super Admin – BKPSDM" :
         role === "verifikator" ? "Verifikator – BKPSDM" :
@@ -290,7 +313,7 @@ onAuthStateChanged(auth, async (user) => {
       document.getElementById("nav-user-role").textContent = labelRole;
       document.getElementById("nav-group-admin").classList.remove("hidden");
       document.getElementById("btn-adm-pengaturan").classList.toggle("hidden", role !== "superadmin");
-      await showVerifikatorView(userData, "beranda");
+      await showVerifikatorView(userData, "portal");
     }
   } finally {
     setLoading(false);

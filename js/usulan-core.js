@@ -1,19 +1,25 @@
-import { db } from "./firebase-config.js";
+import { auth, db } from "./firebase-config.js";
 import {
-  collection, addDoc, query, where, getDocs, getDoc, doc, updateDoc, serverTimestamp
+  collection, addDoc, query, where, getDocs, doc, updateDoc, serverTimestamp
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
-import { DEFAULT_LAYANAN, GAS_GDRIVE_URL } from "./layanan-forms.js";
-import { REF_GOLONGAN_PNS, getStatusBadgeClass } from "./referensi-statis.js";
-import { initProfilView } from "./profil.js";
-
-const loader = document.getElementById("global-loader");
-const setLoading = (show) => loader.classList.toggle("hidden", !show);
+import { DEFAULT_LAYANAN, GAS_GDRIVE_URL, bindSmartMutasiFields } from "./layanan-forms.js";
+import { REF_GOLONGAN_PNS, REF_JENJANG_JF, getStatusBadgeClass } from "./referensi-statis.js";
+import { initProfilView, getMasterList } from "./profil.js";
+import { setLoading, escapeHtml, formatWaktuID, getTahunDariPeriode } from "./ui-utils.js";
+import {
+  loadJadwalLayanan, loadBatasLokalSkpd, formatLabelJadwal,
+  cekStatusBukaJadwal, cekKonflikUsulan
+} from "./jadwal-helper.js";
 
 let activeLayanan = null;
 let activeDetailUsulan = null;
 let myUsulanList = [];
 
 export async function initBerandaUsulan(userData) {
+  // Pastikan akordion "Buat Usulan Baru" selalu tertutup secara default
+  document.getElementById("wrap-grid-layanan")?.classList.add("hidden");
+  document.getElementById("icon-toggle-layanan")?.classList.remove("rotate-180");
+
   await loadUsulanSaya(userData);
   renderMenuLayanan(userData);
 }
@@ -26,16 +32,6 @@ function formatTanggalID(tglStr) {
   return d.toLocaleDateString("id-ID", { day: "2-digit", month: "long", year: "numeric" });
 }
 
-// Helper format Firestore Timestamp -> 12 Des 2026, 19:05 WITA
-function formatWaktuID(ts, prefix = "Diperbarui: ") {
-  if (!ts) return "";
-  const d = typeof ts.toDate === "function" ? ts.toDate() : new Date(ts);
-  if (isNaN(d)) return "";
-  const tgl = d.toLocaleDateString("id-ID", { day: "2-digit", month: "short", year: "numeric" });
-  const jam = d.toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit", hour12: false });
-  return `${prefix}${tgl}, ${jam} WITA`;
-}
-
 // Helper teks tanggal pengajuan (mandiri vs via Pengelola)
 function getInfoAjuan(u) {
   const tgl = formatWaktuID(u.created_at, "");
@@ -45,19 +41,21 @@ function getInfoAjuan(u) {
     : `Diajukan: ${tgl}`;
 }
 
-// Helper cek apakah usulan masih aktif (belum Selesai & belum TMS)
-function isUsulanAktif(u) {
-  const isTms = u.status_skpd === "TMS – Ditunda/Batal" || u.status_bkpsdm === "TMS – Ditunda/Batal";
-  const isSelesai = u.status_bkpsdm === "Selesai – Terbit SK";
-  return !isTms && !isSelesai;
+// Helper teks jadwal (Periode KP / Kelompok Usulan) pada daftar & judul detail
+function getJadwalDisplay(u, layanan) {
+  const ds = u.data_spesifik || {};
+  const field = layanan?.jadwal_field || "periode_kp";
+  const val = ds[field] || ds.periode_kp || ds.kelompok_usulan || "";
+  if (!val) return "";
+  return layanan?.kode === "kp" ? `Periode ${val}` : val;
 }
 
-// Helper cek apakah usulan masih boleh diedit Pengusul (belum ACC BKPSDM, belum Selesai, belum TMS)
 function canEditUsulan(u) {
   const stBkpsdm = u.status_bkpsdm || "";
   const isAccOrDone = stBkpsdm.startsWith("ACC") || stBkpsdm === "Selesai – Terbit SK";
   const isTms = u.status_skpd === "TMS – Ditunda/Batal" || stBkpsdm === "TMS – Ditunda/Batal";
-  return !isAccOrDone && !isTms;
+  const inTpk = Boolean(u.masuk_tpk);
+  return !isAccOrDone && !isTms && !inTpk;
 }
 
 // Helper render HTML Snapshot Profil (dipakai di Modal Buat Usulan & Modal Detail)
@@ -69,20 +67,20 @@ function buildSnapshotHTML(p, nip, nama, statusKepeg) {
   return `
     <div class="pb-3 mb-3 border-b border-slate-200 flex items-center justify-between gap-2">
       <div>
-        <p class="text-sm font-bold text-slate-900 leading-tight">${nama}</p>
-        <p class="text-xs text-slate-500 mt-0.5">NIP. ${nip}</p>
+        <p class="text-sm font-bold text-slate-900 leading-tight">${escapeHtml(nama || "-")}</p>
+        <p class="text-xs text-slate-500 mt-0.5">NIP. ${escapeHtml(nip || "-")}</p>
       </div>
-      ${statusKepeg ? `<span class="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-indigo-100 text-indigo-700 shrink-0">${statusKepeg}</span>` : ""}
+      ${statusKepeg ? `<span class="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-indigo-100 text-indigo-700 shrink-0">${escapeHtml(statusKepeg)}</span>` : ""}
     </div>
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-3 text-xs">
       <div class="sm:col-span-2">
         <p class="text-[11px] text-slate-400 font-medium">Unit Kerja / Organisasi</p>
-        <p class="font-semibold text-slate-800 mt-0.5">${unitKerja}</p>
+        <p class="font-semibold text-slate-800 mt-0.5">${escapeHtml(unitKerja || "-")}</p>
       </div>
       <div class="sm:col-span-2">
         <p class="text-[11px] text-slate-400 font-medium">Jabatan Saat Ini</p>
         <p class="font-semibold text-slate-800 mt-0.5">
-          ${p.nama_jabatan} <span class="text-slate-500 font-normal">(${p.jenis_jabatan}${p.jenjang_jf ? ` – ${p.jenjang_jf}` : ""})</span>
+          ${escapeHtml(p.nama_jabatan || "-")} <span class="text-slate-500 font-normal">(${escapeHtml(p.jenis_jabatan || "-")}${p.jenjang_jf ? ` – ${escapeHtml(p.jenjang_jf)}` : ""})</span>
         </p>
       </div>
       <div>
@@ -91,11 +89,11 @@ function buildSnapshotHTML(p, nip, nama, statusKepeg) {
       </div>
       <div>
         <p class="text-[11px] text-slate-400 font-medium">Tempat, Tanggal Lahir</p>
-        <p class="font-semibold text-slate-800 mt-0.5">${p.tempat_lahir}, ${formatTanggalID(p.tanggal_lahir)}</p>
+        <p class="font-semibold text-slate-800 mt-0.5">${escapeHtml(p.tempat_lahir || "-")}, ${formatTanggalID(p.tanggal_lahir)}</p>
       </div>
       <div>
         <p class="text-[11px] text-slate-400 font-medium">Golongan Saat Ini</p>
-        <p class="font-semibold text-slate-800 mt-0.5">${p.golongan}${p.pangkat ? ` (${p.pangkat})` : ""}</p>
+        <p class="font-semibold text-slate-800 mt-0.5">${escapeHtml(p.golongan || "-")}${p.pangkat ? ` (${escapeHtml(p.pangkat)})` : ""}</p>
       </div>
       <div>
         <p class="text-[11px] text-slate-400 font-medium">TMT Golongan</p>
@@ -103,77 +101,195 @@ function buildSnapshotHTML(p, nip, nama, statusKepeg) {
       </div>
       <div class="sm:col-span-2 pt-2 border-t border-slate-200/70 flex items-center justify-between">
         <span class="text-[11px] text-slate-400 font-medium">Nomor WhatsApp Aktif</span>
-        <span class="font-semibold text-emerald-700"><i class="fa-brands fa-whatsapp mr-1"></i>${p.no_wa}</span>
+        <span class="font-semibold text-emerald-700"><i class="fa-brands fa-whatsapp mr-1"></i>${escapeHtml(p.no_wa || "-")}</span>
       </div>
     </div>
   `;
 }
 
 // Helper render field dinamis (dipakai untuk Buat Usulan & Edit Data Usulan)
-async function renderDynamicFields(containerEl, layanan, existingValues = {}) {
-  const periodeKPList = layanan.kode === "kp" ? await getPeriodeKPAktif() : [];
+async function renderDynamicFields(containerEl, layanan, existingValues = {}, { lockJadwal = false } = {}) {
+  const adaFieldJf = layanan.fields.some((f) => f.type === "jabatan_fungsional");
+  const listJf = adaFieldJf ? await getMasterList("jabatan_fungsional") : [];
+  
+  const adaFieldUnor = layanan.fields.some((f) => f.type === "unor_induk_tujuan");
+  const listUnor = adaFieldUnor ? await getMasterList("unor_induk") : [];
+  const adaFieldPel = layanan.fields.some((f) => f.type === "jabatan_pelaksana");
+  const listPelaksana = adaFieldPel ? await getMasterList("jabatan_pelaksana") : [];
+  
+  const user = window.CURRENT_USER;
+  const adaFieldJadwal = layanan.fields.some((f) => f.type === "jadwal" || f.type === "periode_kp");
+  let jadwalAktif = [];
+  let batasLokalMap = {};
+
+  if (adaFieldJadwal) {
+    const resJadwal = await loadJadwalLayanan(layanan);
+    jadwalAktif = resJadwal.aktif;
+    if (layanan.pakai_batas_lokal && user?.unor_induk) {
+      batasLokalMap = await loadBatasLokalSkpd(user.unor_induk);
+    }
+  }
 
   containerEl.innerHTML = layanan.fields.map((f) => {
     const val = existingValues[f.id] || "";
-    if (f.type === "periode_kp") {
-      // Cek status tiap periode secara cepat (sudah di-cache)
-      const optsHtml = periodeKPList.map((p) => {
-        const pObj = cachedPeriodeDaftar.find((x) => x.nama === p);
-        const lokal = cachedBatasLokal?.[p];
-        const now = new Date();
-        const gMulai = parseWitaDate(pObj?.mulai_wita);
-        const gSelesai = parseWitaDate(pObj?.selesai_wita);
-        const lMulai = parseWitaDate(lokal?.mulai_wita);
-        const lSelesai = parseWitaDate(lokal?.selesai_wita);
 
-        const tutup = (gMulai && now < gMulai) || (gSelesai && now > gSelesai) ||
-                      (lMulai && now < lMulai) || (lSelesai && now > lSelesai);
-        return `<option value="${p}" ${p === val ? "selected" : ""} ${tutup && p !== val ? "disabled" : ""}>${p}${tutup ? " (Ditutup / Belum Dibuka)" : ""}</option>`;
-      }).join("");
+    if (f.type === "jadwal" || f.type === "periode_kp") {
+      if (lockJadwal && val) {
+        return `<div>
+          <label class="block text-xs font-semibold text-slate-600 mb-1">${escapeHtml(f.label)} <span class="font-normal text-slate-400">(Terkunci)</span></label>
+          <input type="text" name="${f.id}" value="${escapeHtml(val)}" readonly
+            class="w-full px-3.5 py-2 rounded-xl bg-slate-100 border border-slate-200 text-sm text-slate-600 font-semibold" />
+        </div>`;
+      }
+      const hasExistingInList = val && jadwalAktif.some((x) => x.nama === val);
+      const optsList = jadwalAktif.map((item) => {
+        const lokal = layanan.pakai_batas_lokal ? batasLokalMap[item.nama] : null;
+        const cek = cekStatusBukaJadwal(item, lokal, layanan.jadwal_label || "jadwal");
+        const tutup = !cek.ok;
+        const label = formatLabelJadwal(item, Boolean(layanan.tampilkan_rentang_jadwal));
+        return `<option value="${escapeHtml(item.nama)}" ${item.nama === val ? "selected" : ""} ${tutup && item.nama !== val ? "disabled" : ""}>${escapeHtml(label)}${tutup ? " (Ditutup / Belum Dibuka)" : ""}</option>`;
+      });
+
+      if (val && !hasExistingInList) {
+        optsList.unshift(`<option value="${escapeHtml(val)}" selected>${escapeHtml(val)}</option>`);
+      }
 
       return `<div>
-        <label class="block text-xs font-semibold text-slate-600 mb-1">${f.label}</label>
+        <label class="block text-xs font-semibold text-slate-600 mb-1">${escapeHtml(f.label)}</label>
         <select name="${f.id}" required class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm bg-white">
-          <option value="">-- Pilih Periode --</option>
-          ${optsHtml}
+          <option value="">-- Pilih ${escapeHtml(layanan.jadwal_label || f.label)} --</option>
+          ${optsList.join("")}
         </select>
       </div>`;
     }
+
+    if (f.type === "jabatan_fungsional") {
+      const opts = [...listJf];
+      if (val && !opts.includes(val)) opts.unshift(val);
+      return `<div>
+        <label class="block text-xs font-semibold text-slate-600 mb-1">${escapeHtml(f.label)}</label>
+        <select name="${f.id}" required class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm bg-white">
+          <option value="">-- Pilih Jabatan Fungsional --</option>
+          ${opts.map((j) => `<option value="${escapeHtml(j)}" ${j === val ? "selected" : ""}>${escapeHtml(j)}</option>`).join("")}
+        </select>
+      </div>`;
+    }
+
+    if (f.type === "jabatan_pelaksana") {
+      const opts = [...listPelaksana];
+      if (val && !opts.includes(val)) opts.unshift(val);
+      return `<div>
+        <label class="block text-xs font-semibold text-slate-600 mb-1">${escapeHtml(f.label)}</label>
+        <select name="${f.id}" required class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm bg-white">
+          <option value="">-- Pilih Jabatan Pelaksana --</option>
+          ${opts.map((j) => `<option value="${escapeHtml(j)}" ${j === val ? "selected" : ""}>${escapeHtml(j)}</option>`).join("")}
+        </select>
+      </div>`;
+    }
+
     if (f.type === "golongan_tujuan") {
       return `<div>
-        <label class="block text-xs font-semibold text-slate-600 mb-1">${f.label}</label>
+        <label class="block text-xs font-semibold text-slate-600 mb-1">${escapeHtml(f.label)}</label>
         <select name="${f.id}" data-gol-tujuan required class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm bg-white">
           <option value="">-- Pilih Golongan Tujuan --</option>
           ${REF_GOLONGAN_PNS.map((g) => `<option value="${g.gol}" ${g.gol === val ? "selected" : ""}>${g.gol}</option>`).join("")}
         </select>
       </div>`;
     }
-    if (f.type === "readonly") {
+
+    if (f.type === "jenjang_tujuan") {
       return `<div>
-        <label class="block text-xs font-semibold text-slate-600 mb-1">${f.label}</label>
-        <input type="text" name="${f.id}" data-pangkat-tujuan value="${val}" readonly placeholder="Terisi otomatis sesuai Golongan Tujuan"
-          class="w-full px-3.5 py-2 rounded-xl bg-slate-100 border border-slate-200 text-sm text-slate-700" />
-      </div>`;
-    }
-    if (f.type === "nip_atasan") {
-      return `<div>
-        <label class="block text-xs font-semibold text-slate-600 mb-1">${f.label}</label>
-        <input type="text" name="${f.id}" data-nip-atasan value="${val}" maxlength="18" inputmode="numeric" placeholder="${f.placeholder || ""}"
-          class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm" />
-      </div>`;
-    }
-    if (f.type === "select") {
-      return `<div>
-        <label class="block text-xs font-semibold text-slate-600 mb-1">${f.label}</label>
-        <select name="${f.id}" ${f.required ? "required" : ""} class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm bg-white">
-          <option value="">-- Pilih --</option>
-          ${f.options.map((o) => `<option value="${o}" ${o === val ? "selected" : ""}>${o}</option>`).join("")}
+        <label class="block text-xs font-semibold text-slate-600 mb-1">${escapeHtml(f.label)}</label>
+        <select name="${f.id}" required class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm bg-white">
+          <option value="">-- Pilih Jenjang Tujuan --</option>
+          ${REF_JENJANG_JF.map((j) => `<option value="${escapeHtml(j)}" ${j === val ? "selected" : ""}>${escapeHtml(j)}</option>`).join("")}
         </select>
       </div>`;
     }
+
+    if (f.type === "readonly") {
+      return `<div>
+        <label class="block text-xs font-semibold text-slate-600 mb-1">${escapeHtml(f.label)}</label>
+        <input type="text" name="${f.id}" data-pangkat-tujuan value="${escapeHtml(val)}" readonly placeholder="Terisi otomatis sesuai Golongan Tujuan"
+          class="w-full px-3.5 py-2 rounded-xl bg-slate-100 border border-slate-200 text-sm text-slate-700" />
+      </div>`;
+    }
+
+    if (f.type === "nip_atasan") {
+      return `<div>
+        <label class="block text-xs font-semibold text-slate-600 mb-1">${escapeHtml(f.label)}</label>
+        <input type="text" name="${f.id}" data-nip-atasan value="${escapeHtml(val)}" maxlength="18" inputmode="numeric" placeholder="${escapeHtml(f.placeholder || "")}"
+          class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm" />
+      </div>`;
+    }
+
+    if (f.type === "jenis_mutasi") {
+      return `<div>
+        <label class="block text-xs font-semibold text-slate-600 mb-1">${escapeHtml(f.label)}</label>
+        <select name="${f.id}" data-mut-jenis required class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm bg-white">
+          <option value="">-- Pilih --</option>
+          ${(f.options || []).map((o) => `<option value="${escapeHtml(o)}" ${o === val ? "selected" : ""}>${escapeHtml(o)}</option>`).join("")}
+        </select>
+      </div>`;
+    }
+
+    if (f.type === "unor_induk_tujuan") {
+      const opts = [...listUnor];
+      if (val && !opts.includes(val)) opts.unshift(val);
+      return `<div data-mut-wrap-unor>
+        <label class="block text-xs font-semibold text-slate-600 mb-1">${escapeHtml(f.label)}</label>
+        <select name="${f.id}" data-mut-unor required class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm bg-white">
+          <option value="">-- Pilih SKPD Tujuan --</option>
+          ${opts.map((u) => `<option value="${escapeHtml(u)}" ${u === val ? "selected" : ""}>${escapeHtml(u)}</option>`).join("")}
+        </select>
+      </div>`;
+    }
+
+    if (f.type === "jenis_unit_tujuan") {
+      return `<div data-mut-wrap-jenis-unit>
+        <label class="block text-xs font-semibold text-slate-600 mb-1">${escapeHtml(f.label)}</label>
+        <select name="${f.id}" data-mut-jenis-unit required class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm bg-white">
+          <option value="">-- Pilih Jenis Unit Tujuan --</option>
+          ${(f.options || []).map((o) => `<option value="${escapeHtml(o)}" ${o === val ? "selected" : ""}>${escapeHtml(o)}</option>`).join("")}
+        </select>
+      </div>`;
+    }
+
+    if (f.type === "nama_unit_tujuan") {
+      return `<div data-mut-wrap-nama-unit class="hidden">
+        <label class="block text-xs font-semibold text-slate-600 mb-1">${escapeHtml(f.label)}</label>
+        <input type="text" name="${f.id}" data-mut-nama-unit value="${escapeHtml(val)}" placeholder="${escapeHtml(f.placeholder || "")}"
+          class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm" />
+      </div>`;
+    }
+
+    if (f.type === "textarea") {
+      return `<div>
+        <label class="block text-xs font-semibold text-slate-600 mb-1">${escapeHtml(f.label)}</label>
+        <textarea name="${f.id}" rows="2" ${f.required ? "required" : ""} placeholder="${escapeHtml(f.placeholder || "")}"
+          class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm">${escapeHtml(val)}</textarea>
+      </div>`;
+    }
+
+    if (f.type === "select") {
+      const optsHtml = (f.options || []).map((o) => {
+        const optVal = typeof o === "object" ? o.value : o;
+        const optLbl = typeof o === "object" ? (o.label || o.value) : o;
+        const isDis = typeof o === "object" && Boolean(o.disabled) && optVal !== val;
+        return `<option value="${escapeHtml(optVal)}" ${optVal === val ? "selected" : ""} ${isDis ? "disabled" : ""}>${escapeHtml(optLbl)}</option>`;
+      }).join("");
+      return `<div>
+        <label class="block text-xs font-semibold text-slate-600 mb-1">${escapeHtml(f.label)}</label>
+        <select name="${f.id}" ${f.required ? "required" : ""} class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm bg-white">
+          <option value="">-- Pilih --</option>
+          ${optsHtml}
+        </select>
+      </div>`;
+    }
+
     return `<div>
-      <label class="block text-xs font-semibold text-slate-600 mb-1">${f.label}</label>
-      <input type="${f.type || "text"}" name="${f.id}" value="${val}" ${f.required ? "required" : ""} placeholder="${f.placeholder || ""}"
+      <label class="block text-xs font-semibold text-slate-600 mb-1">${escapeHtml(f.label)}</label>
+      <input type="${f.type || "text"}" name="${f.id}" value="${escapeHtml(val)}" ${f.required ? "required" : ""} placeholder="${escapeHtml(f.placeholder || "")}"
         class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm" />
     </div>`;
   }).join("");
@@ -195,71 +311,15 @@ async function renderDynamicFields(containerEl, layanan, existingValues = {}) {
       e.target.value = e.target.value.replace(/\D/g, "").slice(0, 18);
     });
   }
+
+  const unorAsal = (lockJadwal && activeDetailUsulan?.unor_induk)
+    ? activeDetailUsulan.unor_induk
+    : (user?.unor_induk || "");
+  bindSmartMutasiFields(containerEl, unorAsal);
+
 }
 
-let cachedPeriodeDaftar = [];
-let cachedBatasLokal = null;
-
-function parseWitaDate(str) {
-  if (!str) return null;
-  const iso = /[Z+]\d{2}:\d{2}$/.test(str) ? str : (str.length === 16 ? `${str}:00+08:00` : `${str}+08:00`);
-  const d = new Date(iso);
-  return isNaN(d) ? null : d;
-}
-
-async function cekBatasWaktuUsulan(periodeNama, unorInduk) {
-  // Pastikan jadwal global sudah dimuat
-  if (cachedPeriodeDaftar.length === 0) await getPeriodeKPAktif();
-  const pObj = cachedPeriodeDaftar.find((p) => p.nama === periodeNama);
-  const now = new Date();
-
-  // 1. Cek Batas Global BKPSDM
-  const gMulai = parseWitaDate(pObj?.mulai_wita);
-  const gSelesai = parseWitaDate(pObj?.selesai_wita);
-  if (gMulai && now < gMulai) {
-    return { ok: false, pesan: `Masa pengusulan periode ${periodeNama} baru dibuka pada ${formatWaktuID(gMulai, "")}.` };
-  }
-  if (gSelesai && now > gSelesai) {
-    return { ok: false, pesan: `Masa pengusulan periode ${periodeNama} telah ditutup pada ${formatWaktuID(gSelesai, "")}.` };
-  }
-
-  // 2. Cek Batas Lokal SKPD (cached agar hemat read)
-  if (unorInduk) {
-    if (cachedBatasLokal === null) {
-      try {
-        const docId = `lokal_${unorInduk.replace(/[^a-zA-Z0-9]/g, "_").toLowerCase()}`;
-        const snap = await getDoc(doc(db, "settings", docId));
-        cachedBatasLokal = snap.exists() ? (snap.data().per_periode || {}) : {};
-      } catch (e) {
-        cachedBatasLokal = {};
-      }
-    }
-    const lokal = cachedBatasLokal[periodeNama];
-    const lMulai = parseWitaDate(lokal?.mulai_wita);
-    const lSelesai = parseWitaDate(lokal?.selesai_wita);
-    if (lMulai && now < lMulai) {
-      return { ok: false, pesan: `Masa pengusulan lokal SKPD Anda untuk periode ${periodeNama} baru dibuka pada ${formatWaktuID(lMulai, "")}.` };
-    }
-    if (lSelesai && now > lSelesai) {
-      return { ok: false, pesan: `Masa pengusulan lokal SKPD Anda untuk periode ${periodeNama} telah ditutup pada ${formatWaktuID(lSelesai, "")}.` };
-    }
-  }
-
-  return { ok: true };
-}
-
-async function getPeriodeKPAktif() {
-  try {
-    const snap = await getDoc(doc(db, "settings", "kp_periode"));
-    if (snap.exists() && Array.isArray(snap.data().daftar)) {
-      cachedPeriodeDaftar = snap.data().daftar;
-      return cachedPeriodeDaftar.filter((p) => p.aktif).map((p) => p.nama);
-    }
-  } catch (e) {}
-  return ["1 Februari 2027", "1 April 2027"];
-}
-
-// 1. Render Kartu Layanan (Terfilter Profil + Status Pengembangan + Anti-Duplikasi)
+// 1. Render Kartu Layanan (Terfilter Profil + Status Pengembangan + Anti-Duplikasi & Konflik Silang)
 function renderMenuLayanan(user) {
   const container = document.getElementById("grid-layanan");
   const eligible = DEFAULT_LAYANAN.filter(
@@ -273,14 +333,16 @@ function renderMenuLayanan(user) {
 
   container.innerHTML = eligible.map((l) => {
     const isDev = l.status_dev === "dev";
-    const adaAktif = !isDev && myUsulanList.some((u) => u.kode_layanan === l.kode && isUsulanAktif(u));
-    const isDisabled = isDev || adaAktif;
+    const konflikRes = !isDev ? cekKonflikUsulan(myUsulanList, l) : { konflik: false };
+    const isDisabled = isDev || konflikRes.konflik;
 
     let subInfo = `<p class="text-xs text-slate-500 mt-0.5">Klik untuk membuat usulan baru</p>`;
     if (isDev) {
       subInfo = `<span class="inline-block mt-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-700">Dalam Tahap Pengembangan</span>`;
-    } else if (adaAktif) {
+    } else if (konflikRes.konflik && konflikRes.samaLayanan) {
       subInfo = `<span class="inline-block mt-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-blue-100 text-blue-700">Terdapat usulan yang belum selesai</span>`;
+    } else if (konflikRes.konflik) {
+      subInfo = `<span class="inline-block mt-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-100 text-rose-700">Tertahan: ${escapeHtml(konflikRes.usulan.nama_layanan)} masih berjalan</span>`;
     }
 
     return `
@@ -289,12 +351,12 @@ function renderMenuLayanan(user) {
           isDisabled ? "border-slate-200 opacity-70 hover:opacity-90" : "border-slate-200 hover:border-indigo-400 hover:shadow-md"
         }">
         <div class="w-11 h-11 rounded-xl flex items-center justify-center shrink-0 transition ${
-          isDisabled ? "bg-slate-100 text-slate-400" : "bg-indigo-50 text-indigo-600 group-hover:bg-indigo-600 group-hover:text-white"
+          isDisabled ? "bg-slate-100 text-slate-400" : "bg-indigo-50 text-indigo-600 group-hover:bg-[#132F5B] group-hover:text-white"
         }">
           <i class="fa-solid ${l.ikon} text-lg"></i>
         </div>
         <div class="min-w-0">
-          <h3 class="text-sm font-bold ${isDisabled ? "text-slate-600" : "text-slate-800 group-hover:text-indigo-700"}">${l.nama}</h3>
+          <h3 class="text-sm font-bold ${isDisabled ? "text-slate-600" : "text-slate-800 group-hover:text-[#132F5B]"}">${escapeHtml(l.nama)}</h3>
           ${subInfo}
         </div>
       </button>
@@ -304,28 +366,69 @@ function renderMenuLayanan(user) {
   container.querySelectorAll("[data-kode-layanan]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const layanan = DEFAULT_LAYANAN.find((x) => x.kode === btn.dataset.kodeLayanan);
+      if (!layanan) return;
+
       if (layanan.status_dev === "dev") {
-        return Swal.fire({ title: layanan.nama, text: "Layanan ini sedang dalam tahap pengembangan dan akan segera diaktifkan.", icon: "info", confirmButtonText: "Mengerti", confirmButtonColor: "#4f46e5" });
-      }
-      if (myUsulanList.some((u) => u.kode_layanan === layanan.kode && isUsulanAktif(u))) {
-        return Swal.fire({ title: "Usulan Masih Berjalan", text: `Anda masih memiliki ${layanan.nama} yang belum selesai. Pantau atau perbaiki data melalui Riwayat Usulan Saya di bawah.`, icon: "info", confirmButtonText: "Mengerti", confirmButtonColor: "#4f46e5" });
+        return Swal.fire({
+          title: layanan.nama,
+          text: "Layanan ini sedang dalam tahap pengembangan dan akan segera diaktifkan.",
+          icon: "info",
+          confirmButtonText: "Mengerti",
+          confirmButtonColor: "#132F5B"
+        });
       }
 
-      // Cek masa pengusulan SEBELUM membuka modal
-      if (layanan.kode === "kp") {
+      const konflikRes = cekKonflikUsulan(myUsulanList, layanan);
+      if (konflikRes.konflik) {
+        if (konflikRes.samaLayanan) {
+          return Swal.fire({
+            title: "Usulan Masih Berjalan",
+            text: `Anda masih memiliki ${layanan.nama} yang belum selesai. Pantau atau perbaiki data melalui Riwayat Usulan Saya di bawah.`,
+            icon: "info",
+            confirmButtonText: "Mengerti",
+            confirmButtonColor: "#132F5B"
+          });
+        }
+        return Swal.fire({
+          title: "Tidak Dapat Diajukan Bersamaan",
+          html: `Anda masih memiliki <strong>${escapeHtml(konflikRes.usulan.nama_layanan)}</strong> yang sedang berjalan.<br><br>
+            <span class="text-xs text-slate-600">${escapeHtml(layanan.nama)} tidak dapat diajukan bersamaan dengan ${escapeHtml(konflikRes.usulan.nama_layanan)}. Pengajuan baru dapat dilakukan setelah usulan sebelumnya berstatus <strong>Selesai – Terbit SK</strong> atau <strong>TMS – Ditunda/Batal</strong>.</span>`,
+          icon: "warning",
+          confirmButtonText: "Mengerti",
+          confirmButtonColor: "#132F5B"
+        });
+      }
+
+      // Cek masa pengusulan SEBELUM membuka modal (untuk semua layanan berjadwal)
+      if (layanan.jadwal_doc) {
         setLoading(true);
         try {
-          const periodeAktif = await getPeriodeKPAktif();
-          const hasilCek = [];
-          for (const p of periodeAktif) {
-            const cek = await cekBatasWaktuUsulan(p, user.unor_induk);
-            hasilCek.push({ periode: p, ...cek });
+          const { aktif } = await loadJadwalLayanan(layanan);
+          if (aktif.length === 0) {
+            return Swal.fire({
+              title: "Belum Ada Jadwal Aktif",
+              text: `Saat ini belum ada ${layanan.jadwal_label || "jadwal"} yang diaktifkan untuk ${layanan.nama}.`,
+              icon: "info",
+              confirmButtonText: "Mengerti",
+              confirmButtonColor: "#132F5B"
+            });
           }
 
-          const adaYangBuka = hasilCek.some((h) => h.ok);
-          if (!adaYangBuka) {
+          const batasLokalMap = layanan.pakai_batas_lokal && user.unor_induk
+            ? await loadBatasLokalSkpd(user.unor_induk)
+            : {};
+
+          const hasilCek = aktif.map((item) => {
+            const lokal = layanan.pakai_batas_lokal ? batasLokalMap[item.nama] : null;
+            return {
+              nama: formatLabelJadwal(item, Boolean(layanan.tampilkan_rentang_jadwal)),
+              ...cekStatusBukaJadwal(item, lokal, layanan.jadwal_label || "jadwal")
+            };
+          });
+
+          if (!hasilCek.some((h) => h.ok)) {
             const detailHtml = hasilCek
-              .map((h) => `<li class="mb-1"><strong>${h.periode}:</strong> ${h.pesan}</li>`)
+              .map((h) => `<li class="mb-1"><strong>${escapeHtml(h.nama)}:</strong> ${escapeHtml(h.pesan)}</li>`)
               .join("");
             return Swal.fire({
               title: "Masa Pengusulan Belum Dibuka / Telah Ditutup",
@@ -376,26 +479,49 @@ document.getElementById("form-usulan-spesifik").addEventListener("submit", async
   const user = window.CURRENT_USER;
   if (!user || !activeLayanan) return;
 
+  const konflikRes = cekKonflikUsulan(myUsulanList, activeLayanan);
+  if (konflikRes.konflik) {
+    return Swal.fire("Tidak Dapat Mengirim", `Masih terdapat ${konflikRes.usulan.nama_layanan} yang belum selesai.`, "warning");
+  }
+
   const dataSpesifik = Object.fromEntries(new FormData(e.target).entries());
   if (dataSpesifik.nip_atasan && !/^\d{16,18}$/.test(dataSpesifik.nip_atasan)) {
     return Swal.fire("NIP Atasan Tidak Valid", "Jika diisi, wajib 18 digit angka tanpa spasi.", "warning");
   }
 
-  if (activeLayanan.kode === "kp" && dataSpesifik.periode_kp) {
-    const cek = await cekBatasWaktuUsulan(dataSpesifik.periode_kp, user.unor_induk);
+  const jadwalField = activeLayanan.jadwal_field;
+  const jadwalVal = jadwalField ? (dataSpesifik[jadwalField] || "") : "";
+
+  if (activeLayanan.jadwal_doc && jadwalVal) {
+    const { daftar } = await loadJadwalLayanan(activeLayanan);
+    const item = daftar.find((x) => x.nama === jadwalVal);
+    if (!item || !item.aktif) {
+      return Swal.fire("Jadwal Tidak Aktif", `${activeLayanan.jadwal_label || "Jadwal"} yang dipilih sudah tidak aktif.`, "warning");
+    }
+    const batasLokalMap = activeLayanan.pakai_batas_lokal && user.unor_induk
+      ? await loadBatasLokalSkpd(user.unor_induk)
+      : {};
+    const cek = cekStatusBukaJadwal(item, activeLayanan.pakai_batas_lokal ? batasLokalMap[jadwalVal] : null, activeLayanan.jadwal_label || "jadwal");
     if (!cek.ok) {
       return Swal.fire("Di Luar Masa Pengusulan", cek.pesan, "warning");
     }
   }
 
+  const tahunUsulan = getTahunDariPeriode(jadwalVal);
+
   setLoading(true);
   try {
     let folderUrl = "";
     if (GAS_GDRIVE_URL && !GAS_GDRIVE_URL.includes("GANTI_DENGAN")) {
+      
+      const idToken = await auth.currentUser?.getIdToken();
+      if (!idToken) throw new Error("Sesi login tidak ditemukan. Silakan login ulang.");
+
       const res = await fetch(GAS_GDRIVE_URL, {
         method: "POST",
         body: JSON.stringify({
-          tahun: 2027,
+          id_token: idToken,
+          tahun: tahunUsulan,
           kode_layanan: activeLayanan.kode,
           nama_layanan: activeLayanan.nama,
           nip: user.nip,
@@ -403,6 +529,7 @@ document.getElementById("form-usulan-spesifik").addEventListener("submit", async
           unor_induk: user.unor_induk
         })
       });
+
       const json = await res.json();
       if (json.status !== "success") throw new Error(json.message || "Gagal membuat folder GDrive.");
       folderUrl = json.folderUrl;
@@ -411,7 +538,7 @@ document.getElementById("form-usulan-spesifik").addEventListener("submit", async
     await addDoc(collection(db, "usulan"), {
       kode_layanan: activeLayanan.kode,
       nama_layanan: activeLayanan.nama,
-      tahun: 2027,
+      tahun: tahunUsulan,
       uid_pengusul: user.uid,
       nip: user.nip,
       nama: user.nama,
@@ -456,7 +583,7 @@ document.getElementById("form-usulan-spesifik").addEventListener("submit", async
       cancelButtonText: "Nanti Saja",
       cancelButtonColor: "#64748b",
       confirmButtonText: folderUrl ? "Buka Folder Berkas Sekarang" : "OK",
-      confirmButtonColor: "#4f46e5"
+      confirmButtonColor: "#132F5B"
     }).then((r) => {
       if (r.isConfirmed && folderUrl) window.open(folderUrl, "_blank");
     });
@@ -468,12 +595,18 @@ document.getElementById("form-usulan-spesifik").addEventListener("submit", async
   }
 });
 
-// 4. Muat Daftar Usulan Saya
+// 4. Muat Daftar Usulan Saya (Terbaru di Paling Atas)
 async function loadUsulanSaya(user) {
   const listEl = document.getElementById("list-usulan-saya");
   const q = query(collection(db, "usulan"), where("nip", "==", user.nip));
   const snap = await getDocs(q);
-  myUsulanList = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  myUsulanList = snap.docs
+    .map((d) => ({ id: d.id, ...d.data() }))
+    .sort((a, b) => {
+      const ta = a.created_at?.toMillis ? a.created_at.toMillis() : 0;
+      const tb = b.created_at?.toMillis ? b.created_at.toMillis() : 0;
+      return tb - ta;
+    });
 
   if (myUsulanList.length === 0) {
     listEl.innerHTML = `<p class="text-sm text-slate-500 text-center py-6">Belum ada usulan yang dibuat.</p>`;
@@ -484,27 +617,26 @@ async function loadUsulanSaya(user) {
     const layanan = DEFAULT_LAYANAN.find((l) => l.kode === u.kode_layanan);
     const ikon = layanan?.ikon || "fa-file-lines";
     const infoAjuan = getInfoAjuan(u);
+    const jadwalTxt = getJadwalDisplay(u, layanan);
 
     return `
       <div class="p-4 rounded-xl border border-slate-200 bg-slate-50/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <!-- Sisi Kiri: Ikon Layanan (tinggi mengikuti teks atas-bawah) + Info Usulan -->
         <div class="flex items-stretch gap-3.5 min-w-0">
           <div class="w-14 sm:w-16 rounded-xl bg-indigo-50 border border-indigo-100 text-indigo-600 flex items-center justify-center shrink-0">
             <i class="fa-solid ${ikon} text-2xl"></i>
           </div>
           <div class="min-w-0 flex flex-col justify-center">
             <h4 class="text-sm font-bold text-slate-800 leading-snug">
-              ${u.nama_layanan}${u.data_spesifik?.periode_kp ? ` <span class="text-slate-300 mx-1">•</span> <span class="text-xs font-medium text-slate-500">Periode ${u.data_spesifik.periode_kp}</span>` : ""}
+              ${escapeHtml(u.nama_layanan)}${jadwalTxt ? ` <span class="text-slate-300 mx-1">•</span> <span class="text-xs font-medium text-slate-500">${escapeHtml(jadwalTxt)}</span>` : ""}
             </h4>
             <div class="flex flex-wrap gap-1.5 mt-1.5 text-[11px] font-semibold">
-              <span class="px-2 py-0.5 rounded-full ${getStatusBadgeClass(u.status_skpd)}">SKPD: ${u.status_skpd}</span>
-              <span class="px-2 py-0.5 rounded-full ${getStatusBadgeClass(u.status_bkpsdm)}">BKPSDM: ${u.status_bkpsdm}</span>
+              <span class="px-2 py-0.5 rounded-full ${getStatusBadgeClass(u.status_skpd)}">SKPD: ${escapeHtml(u.status_skpd)}</span>
+              <span class="px-2 py-0.5 rounded-full ${getStatusBadgeClass(u.status_bkpsdm)}">BKPSDM: ${escapeHtml(u.status_bkpsdm)}</span>
             </div>
-            ${infoAjuan ? `<p class="text-[11px] text-slate-400 mt-1.5"><i class="fa-regular fa-calendar-plus mr-1"></i>${infoAjuan}</p>` : ""}
+            ${infoAjuan ? `<p class="text-[11px] text-slate-400 mt-1.5"><i class="fa-regular fa-calendar-plus mr-1"></i>${escapeHtml(infoAjuan)}</p>` : ""}
           </div>
         </div>
 
-        <!-- Sisi Kanan: Tombol Aksi -->
         <div class="flex flex-wrap gap-2 shrink-0">
           ${u.folder_gdrive_url ? `<a href="${u.folder_gdrive_url}" target="_blank" class="px-3 py-1.5 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-800 text-xs font-semibold"><i class="fa-brands fa-google-drive mr-1"></i>Folder Berkas</a>` : ""}
           ${u.status_bkpsdm === "Selesai – Terbit SK" && u.sk_url ? `<a href="${u.sk_url}" target="_blank" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"><i class="fa-solid fa-download mr-1"></i>Unduh SK</a>` : ""}
@@ -527,24 +659,23 @@ function openDetailModal(id) {
 
   const editable = canEditUsulan(u);
   const layanan = DEFAULT_LAYANAN.find((l) => l.kode === u.kode_layanan);
+  const jadwalTxt = getJadwalDisplay(u, layanan);
 
   document.getElementById("det-title").innerHTML =
-    `<span class="text-white font-bold">${u.nama_layanan}</span>${u.data_spesifik?.periode_kp ? ` <span class="text-white/30 mx-1">•</span> <span class="text-sm font-medium text-amber-300">Periode ${u.data_spesifik.periode_kp}</span>` : ""}`;
+    `<span class="text-white font-bold">${escapeHtml(u.nama_layanan)}</span>${jadwalTxt ? ` <span class="text-white/30 mx-1">•</span> <span class="text-sm font-medium text-amber-300">${escapeHtml(jadwalTxt)}</span>` : ""}`;
   const infoAjuan = getInfoAjuan(u);
   document.getElementById("det-status-badges").innerHTML = `
-    <span class="px-2.5 py-0.5 rounded-full ${getStatusBadgeClass(u.status_skpd)}">SKPD: ${u.status_skpd}</span>
-    <span class="px-2.5 py-0.5 rounded-full ${getStatusBadgeClass(u.status_bkpsdm)}">BKPSDM: ${u.status_bkpsdm}</span>
-    ${infoAjuan ? `<p class="w-full text-[11px] text-slate-300 font-normal mt-1"><i class="fa-regular fa-calendar-plus mr-1"></i>${infoAjuan}</p>` : ""}
+    <span class="px-2.5 py-0.5 rounded-full ${getStatusBadgeClass(u.status_skpd)}">SKPD: ${escapeHtml(u.status_skpd)}</span>
+    <span class="px-2.5 py-0.5 rounded-full ${getStatusBadgeClass(u.status_bkpsdm)}">BKPSDM: ${escapeHtml(u.status_bkpsdm)}</span>
+    ${infoAjuan ? `<p class="w-full text-[11px] text-slate-300 font-normal mt-1"><i class="fa-regular fa-calendar-plus mr-1"></i>${escapeHtml(infoAjuan)}</p>` : ""}
   `;
 
-  // Catatan Pengelola (Atas) & Verifikator (Bawah)
   document.getElementById("det-catatan-pengelola").textContent = u.catatan_pengelola || "Belum ada catatan.";
-  document.getElementById("det-catatan-pengelola-time").textContent = u.catatan_pengelola ? formatWaktuID(u.catatan_pengelola_at) : "";
+  document.getElementById("det-catatan-pengelola-time").textContent = u.catatan_pengelola ? formatWaktuID(u.catatan_pengelola_at, "Diperbarui: ") : "";
   document.getElementById("det-catatan-verifikator").textContent = u.catatan_verifikator || "Belum ada catatan.";
-  document.getElementById("det-catatan-verifikator-time").textContent = u.catatan_verifikator ? formatWaktuID(u.catatan_verifikator_at) : "";
+  document.getElementById("det-catatan-verifikator-time").textContent = u.catatan_verifikator ? formatWaktuID(u.catatan_verifikator_at, "Diperbarui: ") : "";
   document.getElementById("det-tanggapan").value = u.tanggapan_pengusul || "";
 
-  // Snapshot Profil
   document.getElementById("det-snapshot-box").innerHTML = buildSnapshotHTML(
     u.snapshot_profil || {}, u.nip, u.nama, window.CURRENT_USER?.status_kepegawaian
   );
@@ -553,22 +684,36 @@ function openDetailModal(id) {
   const dataSpec = u.data_spesifik || {};
   const viewBox = document.getElementById("det-data-view");
   if (layanan && layanan.fields.length > 0) {
-    viewBox.innerHTML = layanan.fields.map((f) => `
-      <div>
-        <p class="text-[11px] text-slate-400 font-medium">${f.label}</p>
-        <p class="font-semibold text-slate-800 mt-0.5">${dataSpec[f.id] || "-"}</p>
-      </div>
-    `).join("");
+    viewBox.innerHTML = layanan.fields
+      .filter((f) => !(dataSpec.jenis_penempatan === "Tetap di Unit Kerja Asal" && ["unor_induk_tujuan", "jenis_unit_tujuan", "nama_unit_tujuan"].includes(f.id)))
+      .map((f) => {
+        const rawVal = dataSpec[f.id];
+        const shownVal = f.type === "date" ? formatTanggalID(rawVal) : (rawVal || "-");
+        const spanCls = f.id === "alasan_mutasi" ? "sm:col-span-2" : "";
+        return `
+          <div class="${spanCls}">
+            <p class="text-[11px] text-slate-400 font-medium">${escapeHtml(f.label)}</p>
+            <p class="font-semibold text-slate-800 mt-0.5 whitespace-pre-line">${escapeHtml(shownVal)}</p>
+          </div>
+        `;
+      }).join("");
   } else {
     viewBox.innerHTML = `<p class="text-slate-400 col-span-full">Tidak ada data spesifik.</p>`;
   }
 
-  // Kontrol Tombol Edit (Aktif hanya jika belum ACC BKPSDM)
   document.getElementById("det-aksi-profil").classList.toggle("hidden", !editable);
   document.getElementById("btn-det-edit-data").classList.toggle("hidden", !editable || !layanan?.fields?.length);
-  document.getElementById("det-lock-info").classList.toggle("hidden", editable);
+  const lockInfoEl = document.getElementById("det-lock-info");
+  lockInfoEl.classList.toggle("hidden", editable);
+  if (!editable) {
+    const lockReason = u.masuk_tpk
+      ? "Data usulan dikunci karena sudah masuk tahap Sidang TPK (BAP)."
+      : (u.status_skpd === "TMS – Ditunda/Batal" || u.status_bkpsdm === "TMS – Ditunda/Batal")
+        ? "Data usulan dikunci karena berstatus TMS – Ditunda/Batal."
+        : "Data usulan sudah dikunci karena telah diproses/ACC oleh BKPSDM.";
+    lockInfoEl.innerHTML = `<i class="fa-solid fa-lock mr-1"></i>${lockReason}`;
+  }
 
-  // Reset mode edit data usulan
   document.getElementById("det-data-view").classList.remove("hidden");
   document.getElementById("det-data-edit-form").classList.add("hidden");
 
@@ -579,7 +724,6 @@ document.getElementById("btn-close-detail").addEventListener("click", () => {
   document.getElementById("modal-detail-usulan").classList.add("hidden");
 });
 
-// Simpan Tanggapan
 document.getElementById("btn-simpan-tanggapan").addEventListener("click", async () => {
   if (!activeDetailUsulan) return;
   const tanggapan = document.getElementById("det-tanggapan").value.trim();
@@ -587,7 +731,7 @@ document.getElementById("btn-simpan-tanggapan").addEventListener("click", async 
   try {
     await updateDoc(doc(db, "usulan", activeDetailUsulan.id), {
       tanggapan_pengusul: tanggapan,
-      tanggapan_pengusul_at: serverTimestamp(), // <-- TAMBAHKAN DI SINI
+      tanggapan_pengusul_at: serverTimestamp(),
       updated_at: serverTimestamp()
     });
     await loadUsulanSaya(window.CURRENT_USER);
@@ -598,13 +742,11 @@ document.getElementById("btn-simpan-tanggapan").addEventListener("click", async 
   }
 });
 
-// Edit Profil dari Modal Detail
 document.getElementById("btn-det-edit-profil").addEventListener("click", () => {
   document.getElementById("modal-detail-usulan").classList.add("hidden");
   initProfilView(window.CURRENT_USER, false);
 });
 
-// Sinkronkan Snapshot Usulan dari Profil Terbaru
 document.getElementById("btn-det-sync-profil").addEventListener("click", async () => {
   if (!activeDetailUsulan || !window.CURRENT_USER) return;
   const u = window.CURRENT_USER;
@@ -617,7 +759,7 @@ document.getElementById("btn-det-sync-profil").addEventListener("click", async (
     cancelButtonText: "Batal",
     cancelButtonColor: "#64748b",
     confirmButtonText: "Ya, Sinkronkan",
-    confirmButtonColor: "#2563eb"
+    confirmButtonColor: "#132F5B"
   });
   if (!res.isConfirmed) return;
 
@@ -651,13 +793,12 @@ document.getElementById("btn-det-sync-profil").addEventListener("click", async (
   }
 });
 
-// Buka Form Edit Data Usulan
 document.getElementById("btn-det-edit-data").addEventListener("click", async () => {
   if (!activeDetailUsulan) return;
   const layanan = DEFAULT_LAYANAN.find((l) => l.kode === activeDetailUsulan.kode_layanan);
   if (!layanan) return;
 
-  await renderDynamicFields(document.getElementById("det-edit-fields-box"), layanan, activeDetailUsulan.data_spesifik || {});
+  await renderDynamicFields(document.getElementById("det-edit-fields-box"), layanan, activeDetailUsulan.data_spesifik || {}, { lockJadwal: true });
   document.getElementById("det-data-view").classList.add("hidden");
   document.getElementById("det-data-edit-form").classList.remove("hidden");
 });
@@ -667,12 +808,16 @@ document.getElementById("btn-batal-edit-data").addEventListener("click", () => {
   document.getElementById("det-data-view").classList.remove("hidden");
 });
 
-// Simpan Perubahan Data Spesifik Usulan
 document.getElementById("det-data-edit-form").addEventListener("submit", async (e) => {
   e.preventDefault();
-  if (!activeDetailUsulan) return;
+  if (!activeDetailUsulan || !canEditUsulan(activeDetailUsulan)) return;
 
+  const layanan = DEFAULT_LAYANAN.find((l) => l.kode === activeDetailUsulan.kode_layanan);
   const dataSpesifik = Object.fromEntries(new FormData(e.target).entries());
+  if (layanan?.jadwal_field && activeDetailUsulan.data_spesifik?.[layanan.jadwal_field]) {
+    dataSpesifik[layanan.jadwal_field] = activeDetailUsulan.data_spesifik[layanan.jadwal_field];
+  }
+
   if (dataSpesifik.nip_atasan && !/^\d{16,18}$/.test(dataSpesifik.nip_atasan)) {
     return Swal.fire("NIP Atasan Tidak Valid", "Jika diisi, wajib 18 digit angka tanpa spasi.", "warning");
   }

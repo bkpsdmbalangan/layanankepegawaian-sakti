@@ -29,7 +29,7 @@ export const REF_GOLONGAN_PNS = [
 export const REF_GOLONGAN_PPPK = ["III", "V", "VI", "VII", "VIII", "IX"];
 
 export const REF_JENJANG_JF = [
-  "Calon", "Pemula", "Pelaksana", "Mahir", "Penyelia",
+  "Pemula", "Terampil", "Mahir", "Penyelia",
   "Ahli Pertama", "Ahli Muda", "Ahli Madya", "Ahli Utama"
 ];
 
@@ -38,8 +38,15 @@ export const REF_JENIS_JABATAN = ["Pelaksana", "Struktural", "Fungsional"];
 // Helper Warna Badge Status Seragam (Pengusul, Pengelola, Verifikator, Pemantau)
 export function getStatusBadgeClass(status = "") {
   if (status === "Selesai – Terbit SK") return "bg-emerald-100 text-emerald-800 border border-emerald-200";
-  if (status.startsWith("Pertek BKN Terbit")) return "bg-violet-100 text-violet-800 border border-violet-200";
-  if (status === "ACC – Diinput ke SIASN" || status === "ACC – Dikirim ke BKN") return "bg-indigo-100 text-indigo-800 border border-indigo-200";
+  if (status.includes("Pertek BKN Terbit")) return "bg-violet-100 text-violet-800 border border-violet-200";
+  if (
+    status === "ACC – Diinput ke SIASN" ||
+    status === "ACC – Dikirim ke BKN" ||
+    status === "ACC – Menunggu Pertek BKN"
+  ) {
+    return "bg-indigo-100 text-indigo-800 border border-indigo-200";
+  }
+  if (status.includes("Telaah Staf")) return "bg-sky-100 text-sky-800 border border-sky-200";
   if (status.startsWith("ACC")) return "bg-cyan-100 text-cyan-800 border border-cyan-200";
   if (status.startsWith("BTS")) return "bg-amber-100 text-amber-800 border border-amber-200";
   if (status.startsWith("TMS")) return "bg-rose-100 text-rose-800 border border-rose-200";

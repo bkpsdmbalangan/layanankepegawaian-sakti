@@ -5,15 +5,57 @@ import {
   REF_JENJANG_JF, REF_JENIS_JABATAN
 } from "./referensi-statis.js";
 import { initBerandaUsulan } from "./usulan-core.js";
+import { escapeHtml, parseTglLahirDariNip } from "./ui-utils.js";
 
 const viewProfil = document.getElementById("view-profil");
 const viewBeranda = document.getElementById("view-beranda");
 const warningBanner = document.getElementById("profil-warning-banner");
 
+function setPengusulNavActive(tab) {
+  const isBeranda = tab === "beranda";
+  const deskBeranda = document.getElementById("btn-nav-beranda");
+  const deskProfil = document.getElementById("btn-nav-profil");
+  if (deskBeranda) {
+    deskBeranda.classList.toggle("text-amber-300", isBeranda);
+    deskBeranda.classList.toggle("bg-white/10", isBeranda);
+  }
+  if (deskProfil) {
+    deskProfil.classList.toggle("text-amber-300", !isBeranda);
+    deskProfil.classList.toggle("bg-white/10", !isBeranda);
+  }
+
+  const mobBeranda = document.getElementById("mob-pengusul-beranda");
+  const mobProfil = document.getElementById("mob-pengusul-profil");
+  if (mobBeranda) {
+    mobBeranda.classList.toggle("text-[#132F5B]", isBeranda);
+    mobBeranda.classList.toggle("bg-indigo-50/70", isBeranda);
+    mobBeranda.classList.toggle("text-slate-500", !isBeranda);
+  }
+  if (mobProfil) {
+    mobProfil.classList.toggle("text-[#132F5B]", !isBeranda);
+    mobProfil.classList.toggle("bg-indigo-50/70", !isBeranda);
+    mobProfil.classList.toggle("text-slate-500", isBeranda);
+  }
+}
+
 const fillSelect = (elId, items, selectedVal = "") => {
   const el = document.getElementById(elId);
+  if (!el) return;
+  const cleanSelected = String(selectedVal || "").trim();
+  const list = Array.isArray(items) ? [...items] : [];
+
+  let matchedVal = cleanSelected;
+  if (cleanSelected) {
+    const found = list.find((it) => String(it).trim().toLowerCase() === cleanSelected.toLowerCase());
+    if (found) {
+      matchedVal = found;
+    } else {
+      list.unshift(cleanSelected);
+    }
+  }
+
   el.innerHTML = `<option value="">-- Pilih --</option>` +
-    items.map((item) => `<option value="${item}" ${item === selectedVal ? "selected" : ""}>${item}</option>`).join("");
+    list.map((item) => `<option value="${escapeHtml(item)}" ${item === matchedVal ? "selected" : ""}>${escapeHtml(item)}</option>`).join("");
 };
 
 // Ambil Master Referensi dengan cache localStorage (hemat read Firestore)
@@ -27,12 +69,24 @@ export async function getMasterList(docId) {
     } catch (e) {}
   }
   const snap = await getDoc(doc(db, "ref_master", docId));
-  const items = snap.exists() && Array.isArray(snap.data().items) ? snap.data().items : [];
+  let items = [];
+  if (snap.exists()) {
+    const data = snap.data();
+    if (Array.isArray(data.items)) {
+      items = data.items;
+    } else {
+      const arrKey = Object.keys(data).find((k) => Array.isArray(data[k]));
+      if (arrKey) items = data[arrKey].filter((x) => typeof x === "string");
+    }
+  }
   localStorage.setItem(cacheKey, JSON.stringify({ ts: Date.now(), items }));
   return items;
 }
 
 export async function initProfilView(userData, isLocked = false) {
+  setPengusulNavActive("profil");
+  document.getElementById("view-tpk")?.classList.add("hidden");
+  document.getElementById("view-verifikator")?.classList.add("hidden");
   viewBeranda.classList.add("hidden");
   viewProfil.classList.remove("hidden");
   warningBanner.classList.toggle("hidden", !isLocked);
@@ -40,7 +94,6 @@ export async function initProfilView(userData, isLocked = false) {
   document.getElementById("prof-nip").value = userData.nip;
   document.getElementById("prof-nama").value = userData.nama || "";
   document.getElementById("prof-status").value = userData.status_kepegawaian;
-  document.getElementById("prof-wa").value = userData.no_wa || "";
   const profWaInput = document.getElementById("prof-wa");
   profWaInput.value = userData.no_wa || "";
   profWaInput.oninput = (e) => {
@@ -48,7 +101,8 @@ export async function initProfilView(userData, isLocked = false) {
   };
   document.getElementById("prof-tmt-gol").value = userData.tmt_golongan || "";
   document.getElementById("prof-tempat-lahir").value = userData.tempat_lahir || "";
-  document.getElementById("prof-tgl-lahir").value = userData.tanggal_lahir || "";
+  const tglLahirNip = parseTglLahirDariNip(userData.nip);
+  document.getElementById("prof-tgl-lahir").value = tglLahirNip || userData.tanggal_lahir || "";
   document.getElementById("prof-tmt-jab").value = userData.tmt_jabatan || "";
   document.getElementById("prof-nama-unit").value = userData.nama_unit_kerja || "";
   document.getElementById("view-pengelola").classList.add("hidden");
@@ -112,7 +166,10 @@ export async function initProfilView(userData, isLocked = false) {
   document.getElementById("prof-jenis-jabatan").onchange = (e) => updateJabatanField(e.target.value);
 }
 
-export function showBerandaView(userData) {
+export async function showBerandaView(userData) {
+  setPengusulNavActive("beranda");
+  document.getElementById("view-tpk")?.classList.add("hidden");
+  document.getElementById("view-verifikator")?.classList.add("hidden");
   viewProfil.classList.add("hidden");
   viewBeranda.classList.remove("hidden");
   document.getElementById("dash-nama").innerHTML =
@@ -124,7 +181,7 @@ export function showBerandaView(userData) {
   document.getElementById("dash-info").textContent =
     `${jabLengkap} • ${userData.unor_induk || "-"}`;
   document.getElementById("view-pengelola").classList.add("hidden");
-  initBerandaUsulan(userData);
+  await initBerandaUsulan(userData);
 }
 
 // Navigasi Navbar
